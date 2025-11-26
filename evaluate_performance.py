@@ -40,7 +40,7 @@ def setup_model():
     """Loads and configures the Gemma 3n model and tokenizer."""
     print("🚀 Loading Gemma 3n model for evaluation...")
     model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name="unsloth/gemma-3n-e2b-it",
+        model_name="unsloth/gemma-3n-E4B-it",  # Fixed: Using E4B (4B params) for consistency
         max_seq_length=4096,
         dtype=torch.float16,
         load_in_4bit=True,
@@ -74,7 +74,7 @@ def get_classification_prompt(valid_classes):
         "Analyze the image and identify all types of man-made waste present. "
         "Return a JSON list containing the names of the debris types you see. "
         f"Each name MUST be one of the following: [{class_list_str}].\n"
-        "Example: [\"Bottle\", \"Fishing_Net\", \"Can\"]\n"
+        "Example: [\"Bottle\", \"FishingNet\", \"Can\"]\n"
         "Your response MUST be ONLY the JSON list."
     )
 
@@ -88,7 +88,7 @@ def run_inference(model, tokenizer, image_path, prompt_text):
         messages = [{"role": "user", "content": prompt_content}]
         
         inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt").to("cuda")
-        output_tokens = model.generate(**inputs, max_new_tokens=2048, temperature=0.1)
+        output_tokens = model.generate(**inputs, max_new_tokens=2048, temperature=0.3)  # Fixed: Increased from 0.1 for better diversity
         raw_response = tokenizer.batch_decode(output_tokens[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
         
         match = re.search(r'\[.*\]', raw_response, re.DOTALL)

@@ -5,10 +5,12 @@ COCO → multimodal chat dataset (Gemma3N/Unsloth) with:
 - robust image resolution across multiple search roots
 - single-file or directory-of-JSONs processing
 
-Produces JSONL where each line is:
-  {"messages":[{"role":"user","content":"..."},
-               {"role":"assistant","content":"..."}]}
-This format is directly consumible by TRL’s SFTTrainer without custom formatting_func.
+Produces JSONL like:
+  {"messages":[
+      {"role":"user","content":[{"type":"text","text":"..."},{"type":"image","image":"..."}]},
+      {"role":"assistant","content":[{"type":"text","text":"[...]"}]}
+  ]}
+Compatible with Unsloth vision fine-tuning format and TRL’s SFTTrainer.
 """
 
 import json
@@ -18,27 +20,51 @@ import random
 import hashlib
 from glob import glob
 from collections import defaultdict
-from typing import List, Dict, Any, Tuple, Set, Optional
+from typing import List, Dict, Any, Tuple, Set, Optional, Union
 from tqdm import tqdm
 from PIL import Image, ImageDraw, ImageFont
 
-# Prompt template
+# Prompt template - Optimized for precise object detection
 USER_PROMPT_TEMPLATE = (
-    "You are a precise, pixel-perfect marine debris detection system. "
-    "Analyze the image and identify ALL man-made waste items. "
-    "Return ONLY a JSON list of detections. Each detection must include:\n"
-    "  - 'debris_type' (one of: [{class_list_str}])\n"
-    "  - 'material' (e.g., 'Plastic', 'Metal')\n"
-    "  - 'confidence_score' (0.0–1.0)\n"
-    "  - 'bounding_box' ([x_min, y_min, x_max, y_max] normalized in [0,1])\n"
-    "Boxes must be extremely tight."
+    "You are an expert marine debris detection system trained on underwater imagery. "
+    "Analyze the image and identify all visible man-made waste items with high precision.\n\n"
+    "For each detection, provide:\n"
+    "1. debris_type: Must be one of [{class_list_str}]\n"
+    "2. material: Likely composition (Plastic, Metal, Fabric, Rubber, Glass, etc.)\n"
+    "3. confidence_score: Your certainty level from 0.0 to 1.0 based on visibility and clarity\n"
+    "4. bounding_box: [x_min, y_min, x_max, y_max] in normalized coordinates [0,1]\n"
+    "   - Draw tight boxes around objects, excluding background water\n"
+    "   - Ensure all coordinates are within valid bounds: 0 ≤ coordinate ≤ 1\n"
+    "   - x_min < x_max and y_min < y_max must always be true\n\n"
+    "Return ONLY a valid JSON array with no additional text.\n\n"
+    "Example output:\n"
+    '[{{"debris_type": "Bottle", "material": "Plastic", "confidence_score": 0.95, '
+    '"bounding_box": [0.123456, 0.234567, 0.345678, 0.456789]}}]'
 )
 
 CATEGORY_TO_MATERIAL_MAPPING = {
-    "Bottle": "Plastic", "Plastic_Bag": "Plastic", "Food_Wrapper": "Plastic",
-    "Fishing_Net": "Plastic", "Rope": "Fabric", "Can": "Metal", "Tire": "Rubber",
-    "Plastic": "Plastic", "Metal": "Metal", "Glass": "Glass",
-    "Fabric": "Fabric", "Rubber": "Rubber", "Default": "Unknown",
+    # Primary marine debris categories
+    "Bottle": "Plastic",
+    "Can": "Metal",
+    "Fishing_Net": "Plastic",
+    "Glove": "Rubber",  # Fixed: Added missing mapping
+    "Mask": "Fabric",  # Fixed: Added missing mapping
+    "Metal_Debris": "Metal",  # Fixed: Added missing mapping
+    "Plastic_Debris": "Plastic",  # Fixed: Was mapping to "Unknown"
+    "Tire": "Rubber",
+
+    # Generic categories
+    "Plastic_Bag": "Plastic",
+    "Food_Wrapper": "Plastic",
+    "Rope": "Fabric",
+    "Plastic": "Plastic",
+    "Metal": "Metal",
+    "Glass": "Glass",
+    "Fabric": "Fabric",
+    "Rubber": "Rubber",
+
+    # Fallback
+    "Default": "Unknown",
 }
 
 def visualize_bounding_boxes(image, detections):
@@ -67,12 +93,14 @@ def visualize_bounding_boxes(image, detections):
         draw.rectangle([(xmin * width, ymin * height),
                         (xmax * width, ymax * height)],
                        outline=color, width=4)
-        text_bbox = draw.textbbox((xmin * width, ymin * height - 22), label, font=font)
-        draw.rectangle(text_bbox, fill=color)
-        draw.text((xmin * width, ymin * height - 22), label, fill="black", font=font)
+        text = f"{label}"
+        tw, th = draw.textlength(text, font=font), 20
+        tx, ty = int(xmin * width), max(0, int(ymin * height) - th - 2)
+        draw.rectangle([(tx, ty), (tx + tw + 6, ty + th)], fill=color)
+        draw.text((tx + 3, ty), text, fill="black", font=font)
     return img_draw
 
-# JSONL helpers
+# ---------- JSONL helpers ----------
 def jsonl_read(path: str) -> List[Dict[str, Any]]:
     data = []
     if not os.path.exists(path):
@@ -94,18 +122,28 @@ def jsonl_write(path: str, rows: List[Dict[str, Any]]):
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+def _extract_image_from_user_content(content: Union[str, List[Dict[str, Any]]]) -> str:
+    """
+    Supports legacy string content with '[Image: path]' AND structured list content with {'type':'image','image':...}.
+    """
+    if isinstance(content, str):
+        marker = "[Image:"
+        idx = content.find(marker)
+        if idx != -1:
+            end = content.find("]", idx)
+            if end != -1:
+                return content[idx + len(marker):end].strip()
+        return ""
+    if isinstance(content, list):
+        for c in content:
+            if isinstance(c, dict) and c.get("type") == "image" and isinstance(c.get("image"), str):
+                return c["image"]
+    return ""
+
 def messages_image_path(sample: Dict[str, Any]) -> str:
-    """Extract image path from messages if present (looking for a token in content)."""
     for m in sample.get("messages", []):
         if m.get("role") == "user":
-            text = m.get("content", "")
-            # simple heuristic: find substring "[Image:" and extract path
-            marker = "[Image:"
-            idx = text.find(marker)
-            if idx != -1:
-                end = text.find("]", idx)
-                if end != -1:
-                    return text[idx + len(marker):end].strip()
+            return _extract_image_from_user_content(m.get("content", ""))
     return ""
 
 def messages_hash(sample: Dict[str, Any]) -> str:
@@ -133,7 +171,7 @@ def is_duplicate(sample: Dict[str, Any], dedupe_on: str, by_image: Set[str], by_
         return messages_hash(sample) in by_hash
     return False
 
-# Image search utilities (same as your original)…
+# ---------- Image search ----------
 def _norm(p: str) -> str:
     return os.path.normpath(p)
 
@@ -196,13 +234,13 @@ def resolve_image_path(rel_path_from_coco: str,
             pass
     return path_to_save
 
+# ---------- Main conversion ----------
 def process_coco_to_multimodal_messages(
     annotations_path: str,
     images_dir: str,
     output_dir: str,
     split_ratio: float = 0.9,
     double_user_format: bool = False,
-    assistant_with_image: bool = False,
     keep_images_without_annotations: bool = False,
     visualize: bool = False,
     max_visualizations: int = 24,
@@ -284,8 +322,30 @@ def process_coco_to_multimodal_messages(
         for a in anns:
             cat_name = categories_info.get(a["category_id"], "object")
             x, y, bw, bh = a["bbox"]
-            x_min = round(x / w, 4); y_min = round(y / h, 4)
-            x_max = round((x + bw) / w, 4); y_max = round((y + bh) / h, 4)
+
+            # Validate bbox dimensions (COCO format: [x, y, width, height])
+            if bw <= 0 or bh <= 0:
+                logging.warning(f"Invalid bbox dimensions in {img_info['file_name']}: {a['bbox']}")
+                continue
+
+            # Normalize coordinates with higher precision (6 decimals instead of 4)
+            # This preserves ~1 pixel accuracy for images up to 1000x1000
+            x_min = x / w
+            y_min = y / h
+            x_max = (x + bw) / w
+            y_max = (y + bh) / h
+
+            # Clamp to valid range [0, 1] to handle edge cases
+            x_min = max(0.0, min(x_min, 1.0))
+            y_min = max(0.0, min(y_min, 1.0))
+            x_max = max(0.0, min(x_max, 1.0))
+            y_max = max(0.0, min(y_max, 1.0))
+
+            # Final validation: ensure min < max
+            if x_min >= x_max or y_min >= y_max:
+                logging.warning(f"Invalid bbox after normalization in {img_info['file_name']}: [{x_min}, {y_min}, {x_max}, {y_max}]")
+                continue
+
             detections.append({
                 "debris_type": cat_name,
                 "material": CATEGORY_TO_MATERIAL_MAPPING.get(cat_name, "Unknown"),
@@ -293,22 +353,24 @@ def process_coco_to_multimodal_messages(
                 "bounding_box": [x_min, y_min, x_max, y_max],
             })
 
-        # Build messages only with text content
-        user_content = instruction + f" [Image: {resolved_path}]"
+        # Structured messages (Unsloth vision format)
         user_block = {
             "role": "user",
-            "content": user_content
+            "content": [
+                {"type": "text",  "text": instruction},
+                {"type": "image", "image": resolved_path}
+            ]
         }
-        assistant_content = json.dumps(detections, ensure_ascii=False)
         assistant_block = {
             "role": "assistant",
-            "content": assistant_content
+            "content": [
+                {"type": "text", "text": json.dumps(detections, ensure_ascii=False)}
+            ]
         }
 
+        messages = [user_block, assistant_block]
         if double_user_format:
-            messages = [user_block, {"role": "user", "content": user_content}]
-        else:
-            messages = [user_block, assistant_block]
+            messages = [user_block, {"role": "user", "content": user_block["content"]}]
 
         sample = {"messages": messages}
 
@@ -379,36 +441,111 @@ def process_dir_of_coco(
     output_dir: str,
     **kwargs
 ):
+    """
+    Lee todos los .json en `annotations_dir` y enruta su contenido al split
+    correcto en `output_dir` según el nombre del fichero:
+      - *train*.json                  -> train_dataset.jsonl
+      - *val|valid|validation*.json   -> validation_dataset.jsonl
+      - *test*.json                   -> test_dataset.jsonl
+    Corrige el bug de "multiple values for keyword argument 'train_filename'".
+    """
     os.makedirs(output_dir, exist_ok=True)
     coco_files = sorted(glob(os.path.join(annotations_dir, "*.json")))
     if not coco_files:
         raise FileNotFoundError(f"No JSON files found in {annotations_dir}")
+
+    # Copia base de kwargs y extrae/elim. filenames para no reenviarlos duplicados
+    base_kwargs = dict(kwargs)
+
+    # Saca (y quita) posibles valores que vengan en kwargs para evitar duplicados
+    default_train_filename = base_kwargs.pop("train_filename", "train_dataset.jsonl")
+    default_val_filename   = base_kwargs.pop("val_filename", "validation_dataset.jsonl")
+    # (si quieres parametrizar test también, añade pop de "test_filename" aquí)
+    default_test_filename  = "test_dataset.jsonl"
+
+    # Helper para detectar split por nombre
+    def detect_split(name: str) -> str:
+        n = name.lower()
+        if "train" in n:
+            return "train"
+        if "test" in n:
+            return "test"
+        if ("validation" in n) or ("valid" in n) or ("val" in n):
+            return "val"
+        return "train"
+
+    print(f"🗂️  Found {len(coco_files)} JSON files in: {annotations_dir}")
+    print(f"📦 Output dir: {output_dir}")
+
     for jf in coco_files:
         name = os.path.splitext(os.path.basename(jf))[0]
-        out_subdir = os.path.join(output_dir, name)
-        print(f"\n=== Processing {jf} -> {out_subdir} ===")
-        process_coco_to_multimodal_messages(
-            annotations_path=jf,
-            images_dir=images_dir,
-            output_dir=out_subdir,
-            **kwargs
-        )
+        split = detect_split(name)
+
+        # Clona kwargs base y fuerza append=True para acumular por split
+        k = dict(base_kwargs)
+        k["append"] = True
+
+        if split == "train":
+            # TODO a train
+            k["split_strategy"] = "all_to_train"
+            print(f"\n=== Processing {jf} -> split=train (file={default_train_filename}) ===")
+            process_coco_to_multimodal_messages(
+                annotations_path=jf,
+                images_dir=images_dir,
+                output_dir=output_dir,
+                train_filename=default_train_filename,   # << se pasa solo aquí
+                val_filename=default_val_filename,       # << y NO vuelve dentro de **k
+                **k
+            )
+
+        elif split == "val":
+            # TODO a val
+            k["split_strategy"] = "all_to_val"
+            print(f"\n=== Processing {jf} -> split=val (file={default_val_filename}) ===")
+            process_coco_to_multimodal_messages(
+                annotations_path=jf,
+                images_dir=images_dir,
+                output_dir=output_dir,
+                train_filename=default_train_filename,
+                val_filename=default_val_filename,
+                **k
+            )
+
+        elif split == "test":
+            # TODO a test: reutilizamos 'all_to_train' escribiendo en test_filename
+            k["split_strategy"] = "all_to_train"
+            print(f"\n=== Processing {jf} -> split=test (file={default_test_filename}) ===")
+            process_coco_to_multimodal_messages(
+                annotations_path=jf,
+                images_dir=images_dir,
+                output_dir=output_dir,
+                train_filename=default_test_filename,    # << aquí escribimos test
+                val_filename=default_val_filename,
+                **k
+            )
+
+        else: continue  # nunca debería pasar
+
+    print("\n✅ Completed directory processing with split routing by filename.")
+    print(f"  - Train JSONL:      {os.path.join(output_dir, default_train_filename)}")
+    print(f"  - Validation JSONL: {os.path.join(output_dir, default_val_filename)}")
+    test_path = os.path.join(output_dir, default_test_filename)
+    if os.path.exists(test_path):
+        print(f"  - Test JSONL:       {test_path}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="COCO → multimodal chat dataset with recursive image search & append.")
     grp = parser.add_mutually_exclusive_group(required=True)
     grp.add_argument("--annotations_path", type=str, help="Path to a single COCO JSON (e.g., train.json).")
-    grp.add_argument("--annotations_dir",  type=str, help="Directory with multiple COCO JSONs (e.g., train/val/test).")
+    grp.add_argument("--annotations_dir",  type=str, default= "C:/Users/aleja/Desktop/RT-DETRv2-Densea/rtdetrv2_pytorch/split_v8", help="Directory with multiple COCO JSONs (e.g., train/val/test).")
 
-    parser.add_argument("--images_dir", type=str, default="./dataset/cleansea_dataset/CocoFormatDataset/train_coco/",
+    parser.add_argument("--images_dir", type=str, default="C:/Users/aleja/Desktop/RT-DETRv2-Densea/rtdetrv2_pytorch/dataset",
                         help="Primary base directory (first direct attempt).")
     parser.add_argument("--output_dir", type=str, default="./prepared_dataset", help="Output directory.")
     parser.add_argument("--split_ratio", type=float, default=0.9, help="Train ratio (e.g., 0.9 => 90/10 split).")
 
     parser.add_argument("--double_user_format", action="store_true",
                         help="Emit two consecutive 'user' messages (text only).")
-    parser.add_argument("--assistant_with_image", action="store_true",
-                        help="Append the image path also in assistant content (not recommended).")
     parser.add_argument("--keep_images_without_annotations", action="store_true",
                         help="Keep images without annotations (assistant returns an empty list).")
 
@@ -450,7 +587,6 @@ if __name__ == "__main__":
     common_kwargs = dict(
         split_ratio=args.split_ratio,
         double_user_format=args.double_user_format,
-        assistant_with_image=args.assistant_with_image,
         keep_images_without_annotations=args.keep_images_without_annotations,
         visualize=args.visualize,
         max_visualizations=args.max_visualizations,

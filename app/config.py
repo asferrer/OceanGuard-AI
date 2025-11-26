@@ -39,9 +39,9 @@ SUMMARY_REPORT_PROMPT_TEMPLATE = (
 DEBRIS_IMPACT_DATA = {
     # Specific Plastic Items
     "Bottle": {"degradation": "450+ years", "risk": "Ingestion by marine life, microplastic pollution.", "icon": "🍾", "risk_score": 8},
-    "Plastic_Bag": {"degradation": "20+ years", "risk": "Suffocation hazard for turtles and marine mammals.", "icon": "🛍️", "risk_score": 9},
+    "PlasticBag": {"degradation": "20+ years", "risk": "Suffocation hazard for turtles and marine mammals.", "icon": "🛍️", "risk_score": 9},
     "Food_Wrapper": {"degradation": "50-80 years", "risk": "Commonly ingested, leading to internal injuries.", "icon": "🍫", "risk_score": 7},
-    "Fishing_Net": {"degradation": "600+ years", "risk": "Ghost fishing, entanglement of large animals.", "icon": "🕸️", "risk_score": 10},
+    "FishingNet": {"degradation": "600+ years", "risk": "Ghost fishing, entanglement of large animals.", "icon": "🕸️", "risk_score": 10},
     "Rope": {"degradation": "50-100 years", "risk": "Entanglement of corals and marine animals.", "icon": " रस्सी", "risk_score": 8},
     
     # Specific Metal Items
@@ -61,7 +61,7 @@ DEBRIS_IMPACT_DATA = {
 
 COLOR_MAP = {
     "bottle": "#FF1493",
-    "plastic_bag": "#FF69B4",
+    "PlasticBag": "#FF69B4",
     "food_wrapper": "#FFC0CB",
     "plastic": "#FF1493",
     "can": "#1E90FF",
@@ -70,7 +70,7 @@ COLOR_MAP = {
     "tire": "#FFD700",
     "rubber": "#FFD700",
     "glass": "#00CED1",
-    "fishing_net": "#FF8C00",
+    "FishingNet": "#FF8C00",
     "net": "#FF8C00",
     "rope": "#FFA500",
     "default": "#FFFFFF"
